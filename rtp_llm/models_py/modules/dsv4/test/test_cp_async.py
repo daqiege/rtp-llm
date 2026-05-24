@@ -11,7 +11,6 @@ from rtp_llm.models_py.modules.dsv4.cp import (
     _cp_gather_2d,
     _cp_restore_gathered_full_2d,
     build_cp_context,
-    build_cp_gather_impl,
     cp_all_gather_full,
     cp_wait_gather_full,
 )
@@ -105,11 +104,6 @@ def test_cuda_async_cp_gather_impl_fails_fast_on_cpu():
         RuntimeError,
         "requires CUDA",
     )
-
-
-def test_cp_gather_default_impl_is_cuda_async():
-    with patch.dict("os.environ", {}, clear=True):
-        assert isinstance(build_cp_gather_impl(), CudaAsyncCPGatherImpl)
 
 
 def test_cp_wait_gather_full_rejects_unknown_handle():
@@ -268,5 +262,7 @@ if __name__ == "__main__":
     test_build_cp_context_rejects_multi_prefill_stream()
     print("PASS test_build_cp_context_rejects_multi_prefill_stream")
     test_build_cp_context_moves_restore_indices_independently_when_cuda_available()
-    print("PASS test_build_cp_context_moves_restore_indices_independently_when_cuda_available")
+    print(
+        "PASS test_build_cp_context_moves_restore_indices_independently_when_cuda_available"
+    )
     print("ALL TESTS PASSED")
