@@ -161,6 +161,9 @@ class BackendRPCServerVisitor:
             if len(input.token_ids.shape) == 2
             else input.token_ids.tolist()
         )
+        # Keep hash generation at the physical KV block granularity. Page-RR
+        # routing samples canonical keys from this full logical-block key list;
+        # it must not recompute request hashes with the virtual block size.
         full_block_cache_keys = get_block_cache_keys(token_ids, self.seq_size_per_block)
         block_cache_keys = self._route_cache_keys(full_block_cache_keys)
         self._report_recent_cache_key_metrics(block_cache_keys)
