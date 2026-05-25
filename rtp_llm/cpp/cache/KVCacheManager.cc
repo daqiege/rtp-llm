@@ -2,17 +2,14 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
-#include <strings.h>
 #include <limits>
-#include <sstream>
 #include <unordered_set>
 
-#include "rtp_llm/cpp/cache/SingleTypeKVCacheAllocator.h"
-#include "rtp_llm/cpp/cache/HybridTypeKVCacheAllocator.h"
-#include "rtp_llm/cpp/cache/HybridPoolKVCacheAllocator.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
+#include "rtp_llm/cpp/cache/HybridPoolKVCacheAllocator.h"
+#include "rtp_llm/cpp/cache/HybridTypeKVCacheAllocator.h"
+#include "rtp_llm/cpp/cache/KVCacheDebug.h"
+#include "rtp_llm/cpp/cache/SingleTypeKVCacheAllocator.h"
 #include "rtp_llm/cpp/cache/SharedBlockCache.h"
 #include "rtp_llm/cpp/cache/connector/KVCacheConnectorCoordinator.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
@@ -26,39 +23,11 @@ namespace rtp_llm {
 
 namespace {
 
-bool kvCacheDebugLogEnabled() {
-    static const bool enabled = []() {
-        const char* value = std::getenv("KV_CACHE_DEBUG_LOG");
-        if (value == nullptr) {
-            return false;
-        }
-        return strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0 || strcasecmp(value, "on") == 0;
-    }();
-    return enabled;
-}
-
-template<typename T>
-std::string previewVector(const std::vector<T>& values, size_t limit = 6) {
-    std::ostringstream oss;
-    oss << "[";
-    for (size_t i = 0; i < values.size() && i < limit; ++i) {
-        if (i != 0) {
-            oss << ",";
-        }
-        oss << values[i];
-    }
-    if (values.size() > limit) {
-        oss << ",...";
-    }
-    oss << "]";
-    return oss.str();
-}
-
 std::string previewCacheKeys(const BatchKVCacheResourcePtr& resource) {
     if (!resource || resource->batchSize() <= 0) {
         return "[]";
     }
-    return previewVector(resource->cacheKeys(0));
+    return previewVector(resource->cacheKeys(0), 6);
 }
 
 size_t expectedCPShardedLocalBlocks(const CPSlotMapper& mapper, int seq_len, int reserve_step) {
@@ -109,6 +78,15 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
                          (int)parallelism_config_.tp_size,
                          config_.seq_size_per_block,
                          cp_slot_mapper_->virtualBlockSize());
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] cp_rr_config enabled=1 cp_rank=%d cp_size=%d block_size=%zu "
+                             "virtual_block_size=%d kv_cache_sharded=%d",
+                             (int)parallelism_config_.tp_rank,
+                             (int)parallelism_config_.tp_size,
+                             config_.seq_size_per_block,
+                             cp_slot_mapper_->virtualBlockSize(),
+                             cp_cfg.kv_cache_sharded);
+        }
     }
 
     RTP_LLM_LOG_INFO("cache config: layer_num=%d, block_num=%d, block_size=%dB, seq_size_per_block=%zu",
@@ -136,12 +114,11 @@ bool KVCacheManager::init() {
 
     const bool is_hybrid = config_.groupNums() > 1;
     if (config_.use_independent_block_pools) {
-        allocator_ = std::make_shared<rtp_llm::HybridPoolKVCacheAllocator>(
-            config_,
-            AllocationType::DEVICE,
-            metrics_reporter_,
-            kv_cache_config_.reserve_block_ratio,
-            pd_sep_config_.role_type);
+        allocator_ = std::make_shared<rtp_llm::HybridPoolKVCacheAllocator>(config_,
+                                                                           AllocationType::DEVICE,
+                                                                           metrics_reporter_,
+                                                                           kv_cache_config_.reserve_block_ratio,
+                                                                           pd_sep_config_.role_type);
     } else if (is_hybrid) {
         allocator_ = std::make_shared<rtp_llm::HybridTypeKVCacheAllocator>(
             config_, AllocationType::DEVICE, metrics_reporter_, kv_cache_config_.reserve_block_ratio);
@@ -181,10 +158,12 @@ MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
     // we use the original const-ref directly with no copy.
     const MallocInfo* effective = &malloc_info;
     MallocInfo        patched;
+    bool              cp_auto_injected = false;
     if (cp_slot_mapper_ && !malloc_info.cp_slot_mapper) {
         patched                = malloc_info;
         patched.cp_slot_mapper = cp_slot_mapper_;
         effective              = &patched;
+        cp_auto_injected       = true;
     }
 
     // Cache-key computation is identical for CP and non-CP — we always have
@@ -199,10 +178,15 @@ MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
     const size_t available_before = allocator_ ? allocator_->availableBlocksNum() : 0;
     const size_t free_before      = allocator_ ? allocator_->freeBlocksNum() : 0;
     if (kvCacheDebugLogEnabled()) {
-        RTP_LLM_LOG_INFO("kv-cache malloc begin: request_id=%ld seq_len=%d reserve_step=%d common_seq_len=%d "
-                         "cur_blocks=%d cache_keys=%zu key_preview=%s reuse_cache=%d enable_device_cache=%d "
-                         "enable_memory_cache=%d available_before=%zu free_before=%zu",
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] manager_malloc_begin request_id=%ld cp_auto_injected=%d cp_active=%d "
+                         "cp_rank=%d cp_size=%d seq_len=%d reserve_step=%d common_seq_len=%d cur_blocks=%d "
+                         "cache_keys=%zu keys=%s reuse_cache=%d enable_device_cache=%d enable_memory_cache=%d "
+                         "available_before=%zu free_before=%zu",
                          effective->request_id,
+                         cp_auto_injected,
+                         effective->cp_slot_mapper && effective->cp_slot_mapper->isSharded(),
+                         effective->cp_slot_mapper ? effective->cp_slot_mapper->cpRank() : -1,
+                         effective->cp_slot_mapper ? effective->cp_slot_mapper->cpSize() : 1,
                          effective->complete_token_ids->seqLength(),
                          effective->complete_token_ids->getReserveStep(),
                          effective->complete_token_ids->commonSeqLength(),
@@ -242,8 +226,8 @@ MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
     if (kvCacheDebugLogEnabled()) {
         const size_t available_after = allocator_ ? allocator_->availableBlocksNum() : 0;
         const size_t free_after      = allocator_ ? allocator_->freeBlocksNum() : 0;
-        RTP_LLM_LOG_INFO("kv-cache malloc end: request_id=%ld success=%d reuse_len=%d match_cost_us=%ld "
-                         "available_after=%zu free_after=%zu",
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] manager_malloc_end request_id=%ld success=%d reuse_len=%d "
+                         "match_cost_us=%ld available_after=%zu free_after=%zu",
                          effective->request_id,
                          result.success,
                          result.reuse_len,
@@ -265,8 +249,11 @@ void KVCacheManager::insertIntoCache(const InsertInfo& insert_info) {
     dropLastPartialBlock(insert_info.batch_kv_cache_resource);
     if (cp_slot_mapper_ && !insert_info.cp_slot_mapper) {
         if (kvCacheDebugLogEnabled()) {
-            RTP_LLM_LOG_INFO("kv-cache insert begin: cp_auto_injected=1 batch_size=%d group_nums=%d cache_keys=%zu "
-                             "key_preview=%s resident=%d",
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] manager_insert_begin cp_auto_injected=1 cp_active=%d cp_rank=%d "
+                             "cp_size=%d batch_size=%d group_nums=%d cache_keys=%zu keys=%s resident=%d",
+                             cp_slot_mapper_->isSharded(),
+                             cp_slot_mapper_->cpRank(),
+                             cp_slot_mapper_->cpSize(),
                              insert_info.batch_kv_cache_resource->batchSize(),
                              insert_info.batch_kv_cache_resource->groupNums(),
                              insert_info.batch_kv_cache_resource->cacheKeys(0).size(),
@@ -279,8 +266,12 @@ void KVCacheManager::insertIntoCache(const InsertInfo& insert_info) {
         return;
     }
     if (kvCacheDebugLogEnabled()) {
-        RTP_LLM_LOG_INFO("kv-cache insert begin: cp_auto_injected=0 batch_size=%d group_nums=%d cache_keys=%zu "
-                         "key_preview=%s resident=%d",
+        const auto& explicit_mapper = insert_info.cp_slot_mapper;
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] manager_insert_begin cp_auto_injected=0 cp_active=%d cp_rank=%d cp_size=%d "
+                         "batch_size=%d group_nums=%d cache_keys=%zu keys=%s resident=%d",
+                         explicit_mapper && explicit_mapper->isSharded(),
+                         explicit_mapper ? explicit_mapper->cpRank() : -1,
+                         explicit_mapper ? explicit_mapper->cpSize() : 1,
                          insert_info.batch_kv_cache_resource->batchSize(),
                          insert_info.batch_kv_cache_resource->groupNums(),
                          insert_info.batch_kv_cache_resource->cacheKeys(0).size(),
@@ -660,10 +651,11 @@ KVCacheInfo KVCacheManager::getKVCacheInfo(int64_t latest_version, bool need_cac
     if (need_cache_keys) {
         std::unordered_set<CacheKeyType> all_keys;
         // device cache keys
-        auto shared_cache = allocator_->sharedBlockCache();
+        std::vector<CacheKeyType> device_cache_keys;
+        auto                      shared_cache = allocator_->sharedBlockCache();
         if (shared_cache) {
-            auto cache_keys = shared_cache->allCacheKeys();
-            all_keys.insert(cache_keys.begin(), cache_keys.end());
+            device_cache_keys = shared_cache->allCacheKeys();
+            all_keys.insert(device_cache_keys.begin(), device_cache_keys.end());
             info.version = shared_cache->version();
         }
         // memory cache keys
@@ -671,9 +663,24 @@ KVCacheInfo KVCacheManager::getKVCacheInfo(int64_t latest_version, bool need_cac
         all_keys.insert(mem_cache_keys.begin(), mem_cache_keys.end());
 
         info.cached_keys.assign(all_keys.begin(), all_keys.end());
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] cache_status_keys latest_version=%ld version=%ld "
+                             "device_keys=%zu device_preview=%s memory_keys=%zu memory_preview=%s "
+                             "merged_keys=%zu merged_preview=%s",
+                             latest_version,
+                             info.version,
+                             device_cache_keys.size(),
+                             previewVector(device_cache_keys).c_str(),
+                             mem_cache_keys.size(),
+                             previewVector(mem_cache_keys).c_str(),
+                             info.cached_keys.size(),
+                             previewVector(info.cached_keys).c_str());
+        }
     }
 
-    const size_t block_size_tokens = config_.seq_size_per_block;
+    const size_t block_size_tokens = cp_slot_mapper_ && cp_slot_mapper_->isSharded() ?
+                                         cp_slot_mapper_->virtualBlockSize() :
+                                         config_.seq_size_per_block;
 
     info.block_size = block_size_tokens;
     if (auto hybrid = std::dynamic_pointer_cast<rtp_llm::HybridPoolKVCacheAllocator>(allocator_)) {

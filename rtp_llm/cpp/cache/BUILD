@@ -19,6 +19,15 @@ cc_library(
 )
 
 cc_library(
+    name = "kv_cache_debug",
+    hdrs = [
+        "KVCacheDebug.h",
+    ],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "block_info",
     hdrs = [
         "BlockInfo.h",
@@ -82,6 +91,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":cache_types",
+        ":kv_cache_debug",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
         "//rtp_llm/cpp/utils:kv_cache_utils",
         "//rtp_llm/cpp/utils:lru_cache",
@@ -130,6 +140,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":block_pool",
+        ":kv_cache_debug",
     ],
 )
 
@@ -168,6 +179,7 @@ cc_library(
     deps = [
         ":kv_cache_allocator_hdr",
         ":kv_cache_group",
+        ":kv_cache_debug",
         "//rtp_llm/cpp/engine_base/stream:complete_token_ids",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
     ],
@@ -266,6 +278,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":cache_core",
+        ":kv_cache_debug",
         "//rtp_llm/cpp/cache/connector",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/cpp/utils:profiling_scope",

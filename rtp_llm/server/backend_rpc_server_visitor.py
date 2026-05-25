@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, AsyncGenerator, List, Optional
 
@@ -11,6 +12,7 @@ from rtp_llm.cpp.model_rpc.model_rpc_client import ModelRpcClient
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.ops import SpeculativeExecutionConfig, VitSeparation, get_block_cache_keys
+from rtp_llm.server.cache_key_routing import route_cache_keys_for_page_rr
 from rtp_llm.server.host_service import HostService, HostServiceArgs
 from rtp_llm.server.master_client import FlexlbResponse, MasterClient
 from rtp_llm.server.misc import format_exception
@@ -36,6 +38,8 @@ class BackendRPCServerVisitor:
         vit_separation: Optional[VitSeparation] = None,  # Optional VitSeparation
         server_config=None,
         master_config=None,
+        parallelism_config=None,
+        prefill_cp_config=None,
     ) -> None:
         """Initialize BackendRPCServerVisitor.
 
@@ -49,6 +53,8 @@ class BackendRPCServerVisitor:
             vit_separation: Optional VitSeparation for multimodal models
             server_config: Optional ServerConfig for master configuration
             master_config: Optional MasterConfig for master client configuration
+            parallelism_config: Optional ParallelismConfig for page-RR route cache keys
+            prefill_cp_config: Optional PrefillCPConfig for page-RR route cache keys
         """
         self.max_seq_len = max_seq_len
         self.seq_size_per_block = seq_size_per_block
@@ -79,6 +85,17 @@ class BackendRPCServerVisitor:
         )
         self.host_service = HostService(host_args)
         self.master_config = master_config
+        self._page_rr_route_cache_keys = False
+        self._page_rr_cp_size = 1
+        if parallelism_config is not None:
+            cp_config = prefill_cp_config or getattr(
+                parallelism_config, "prefill_cp_config", None
+            )
+            tp_size = int(getattr(parallelism_config, "tp_size", 1) or 1)
+            kv_cache_sharded = bool(getattr(cp_config, "kv_cache_sharded", False))
+            if kv_cache_sharded and tp_size > 1:
+                self._page_rr_route_cache_keys = True
+                self._page_rr_cp_size = tp_size
         self.master_client = MasterClient(
             host_service=self.host_service,
             server_config=server_config,
@@ -144,8 +161,21 @@ class BackendRPCServerVisitor:
             if len(input.token_ids.shape) == 2
             else input.token_ids.tolist()
         )
-        block_cache_keys = get_block_cache_keys(token_ids, self.seq_size_per_block)
+        full_block_cache_keys = get_block_cache_keys(token_ids, self.seq_size_per_block)
+        block_cache_keys = self._route_cache_keys(full_block_cache_keys)
         self._report_recent_cache_key_metrics(block_cache_keys)
+        if self._kv_cache_debug_log_enabled():
+            route_logger.info(
+                "[DSV4CacheDebug] frontend_route_cache_keys request_id=%s page_rr=%s cp_size=%d full_keys=%d "
+                "full_preview=%s route_keys=%d route_preview=%s",
+                input.request_id,
+                self._page_rr_route_cache_keys,
+                self._page_rr_cp_size,
+                len(full_block_cache_keys),
+                self._preview_cache_keys(full_block_cache_keys),
+                len(block_cache_keys),
+                self._preview_cache_keys(block_cache_keys),
+            )
 
         try:
             route_result = await self.master_client.get_backend_role_addrs(
@@ -207,6 +237,43 @@ class BackendRPCServerVisitor:
             )
         except Exception:
             route_logger.exception("failed to report recent cache key metrics")
+
+    def _route_cache_keys(self, block_cache_keys: List[int]) -> List[int]:
+        return route_cache_keys_for_page_rr(
+            block_cache_keys, self._page_rr_route_cache_keys, self._page_rr_cp_size
+        )
+
+    @staticmethod
+    def _debug_cache_key_limit(default: int = 8) -> int:
+        value = os.environ.get("KV_CACHE_DEBUG_KEY_LIMIT", "")
+        if not value:
+            return default
+        if value.lower() in {"0", "all", "full"}:
+            return 0
+        try:
+            return max(0, int(value))
+        except ValueError:
+            return default
+
+    @classmethod
+    def _preview_cache_keys(
+        cls, block_cache_keys: List[int], limit: Optional[int] = None
+    ) -> str:
+        if limit is None:
+            limit = cls._debug_cache_key_limit()
+        render_limit = len(block_cache_keys) if limit == 0 else limit
+        preview = ",".join(str(key) for key in block_cache_keys[:render_limit])
+        if limit != 0 and len(block_cache_keys) > limit:
+            preview += ",..."
+        return f"[{preview}]"
+
+    @staticmethod
+    def _kv_cache_debug_log_enabled() -> bool:
+        return os.environ.get("KV_CACHE_DEBUG_LOG", "").lower() in {
+            "1",
+            "true",
+            "on",
+        }
 
     async def get_domain_route_addrs(self, input: GenerateInput):
         specified_roles = {addr.role for addr in input.generate_config.role_addrs}
@@ -443,4 +510,6 @@ def create_backend_rpc_server_visitor(
         vit_separation=vit_separation,
         server_config=py_env_configs.server_config,
         master_config=py_env_configs.master_config,
+        parallelism_config=engine_config.parallelism_config,
+        prefill_cp_config=py_env_configs.prefill_cp_config,
     )

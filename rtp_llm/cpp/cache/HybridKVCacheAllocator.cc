@@ -6,6 +6,7 @@
 
 #include "rtp_llm/cpp/cache/BlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/KVCacheDebug.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
@@ -16,6 +17,19 @@ namespace {
 // CP shard helpers: when mapper is null/passthrough, all helpers no-op.
 inline int cpEffectiveSeqLen(const std::shared_ptr<CPSlotMapper>& mapper, int seq_len) {
     return (mapper && mapper->isSharded()) ? mapper->effectiveSeqLenForAlloc(seq_len) : seq_len;
+}
+
+const char* cacheGroupTypeName(CacheGroupType group_type) {
+    switch (group_type) {
+        case CacheGroupType::FULL:
+            return "FULL";
+        case CacheGroupType::LINEAR:
+            return "LINEAR";
+        case CacheGroupType::SWA:
+            return "SWA";
+        default:
+            return "UNKNOWN";
+    }
 }
 
 inline CacheKeysType cpEffectiveCacheKeys(const std::shared_ptr<CPSlotMapper>& mapper, const CacheKeysType& full) {
@@ -87,10 +101,28 @@ int HybridKVCacheAllocator::reuseCache(const CacheKeysType&                 cach
     int                           min_full_reuse_blocks = static_cast<int>(cache_keys.size());
     std::vector<BlockIndicesType> full_matched_blocks(kv_cache_groups_.size());
 
+    if (kvCacheDebugLogEnabled()) {
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_reuse_begin cp_active=%d cp_size=%d match_keys=%zu preview=%s "
+                         "full_groups=%zu linear_groups=%zu swa_groups=%zu",
+                         cp_mapper && cp_mapper->isSharded(),
+                         cp_scale,
+                         cache_keys.size(),
+                         previewVector(cache_keys).c_str(),
+                         full_group_ids_.size(),
+                         linear_group_ids_.size(),
+                         swa_group_ids_.size());
+    }
+
     for (int gid : full_group_ids_) {
         auto match_result     = kv_cache_groups_[static_cast<size_t>(gid)]->match(cache_keys);
         min_full_reuse_blocks = std::min(min_full_reuse_blocks, static_cast<int>(match_result.reuse_blocks));
         full_matched_blocks[static_cast<size_t>(gid)] = std::move(match_result.block_indices);
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_full_group_match gid=%d reuse_blocks=%zu blocks=%s",
+                             gid,
+                             match_result.reuse_blocks,
+                             previewVector(full_matched_blocks[static_cast<size_t>(gid)]).c_str());
+        }
     }
 
     int                           pos = min_full_reuse_blocks - 1;
@@ -108,6 +140,12 @@ int HybridKVCacheAllocator::reuseCache(const CacheKeysType&                 cach
             auto result = linear_group->matchSingleKey(cache_keys[static_cast<size_t>(pos)]);
             if (result.block_indices.empty()) {
                 all_tail_groups_matched = false;
+                if (kvCacheDebugLogEnabled()) {
+                    RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_tail_match_miss gid=%d type=LINEAR pos=%d key=%ld",
+                                     gid,
+                                     pos,
+                                     cache_keys[static_cast<size_t>(pos)]);
+                }
                 break;
             }
             candidate_linear_tail_blocks[i] = result.block_indices[0];
@@ -122,6 +160,12 @@ int HybridKVCacheAllocator::reuseCache(const CacheKeysType&                 cach
             auto result = swa_group->matchSingleKey(cache_keys[static_cast<size_t>(pos)]);
             if (result.block_indices.empty()) {
                 all_tail_groups_matched = false;
+                if (kvCacheDebugLogEnabled()) {
+                    RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_tail_match_miss gid=%d type=SWA pos=%d key=%ld",
+                                     gid,
+                                     pos,
+                                     cache_keys[static_cast<size_t>(pos)]);
+                }
                 break;
             }
             candidate_swa_tail_blocks[i].push_back(result.block_indices[0]);
@@ -134,6 +178,15 @@ int HybridKVCacheAllocator::reuseCache(const CacheKeysType&                 cach
     }
 
     const int reuse_blocks_len = has_tail_groups ? std::max(pos + 1, 0) : std::max(min_full_reuse_blocks, 0);
+    if (kvCacheDebugLogEnabled()) {
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_reuse_end min_full_reuse_blocks=%d tail_pos=%d "
+                         "has_tail_groups=%d reuse_blocks=%d logical_reuse_blocks=%d",
+                         min_full_reuse_blocks,
+                         pos,
+                         has_tail_groups,
+                         reuse_blocks_len,
+                         reuse_blocks_len * cp_scale);
+    }
     if (reuse_blocks_len <= 0) {
         return 0;
     }
@@ -202,9 +255,23 @@ MallocResult HybridKVCacheAllocator::initMallocForCommonLen(const MallocInfo& ma
         const bool    cp_active = cp_mapper && cp_mapper->isSharded();
         CacheKeysType match_keys(cp_keys.begin(),
                                  cp_active ? cp_keys.end() : (cp_keys.empty() ? cp_keys.end() : cp_keys.end() - 1));
-        auto          begin_us = currentTimeUs();
-        reuse_blocks           = reuseCache(match_keys, *kv_resource, cp_mapper);
-        match_cost_time_us     = currentTimeUs() - begin_us;
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_match_keys cp_active=%d cp_size=%d full_keys=%zu full_preview=%s "
+                             "cp_keys=%zu cp_preview=%s match_keys=%zu match_preview=%s common_seq_len=%d seq_len=%d",
+                             cp_active,
+                             cp_active ? cp_mapper->cpSize() : 1,
+                             cache_keys.size(),
+                             previewVector(cache_keys).c_str(),
+                             cp_keys.size(),
+                             previewVector(cp_keys).c_str(),
+                             match_keys.size(),
+                             previewVector(match_keys).c_str(),
+                             common_seq_len,
+                             seq_len);
+        }
+        auto begin_us      = currentTimeUs();
+        reuse_blocks       = reuseCache(match_keys, *kv_resource, cp_mapper);
+        match_cost_time_us = currentTimeUs() - begin_us;
 
         for (int gid = 0; gid < kv_resource->groupNums(); ++gid) {
             const auto&      blocks = kv_resource->blocks(0, gid);
@@ -366,6 +433,12 @@ void HybridKVCacheAllocator::insertIntoCache(const InsertInfo& insert_info) {
         }
 
         if (!cp_active) {
+            if (kvCacheDebugLogEnabled()) {
+                RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_insert_begin cp_active=0 batch=%d full_keys=%zu preview=%s",
+                                 batch_id,
+                                 full_keys.size(),
+                                 previewVector(full_keys).c_str());
+            }
             // Non-CP fast path: aggregate all groups under one key per put, reverse iterate
             // so prefix-base cache_keys[0] lands at MRU end of SharedBlockCache LRU.
             const size_t max_keys = full_keys.size();
@@ -384,6 +457,15 @@ void HybridKVCacheAllocator::insertIntoCache(const InsertInfo& insert_info) {
                     }
                 }
                 if (has_valid) {
+                    if (kvCacheDebugLogEnabled()) {
+                        RTP_LLM_LOG_INFO(
+                            "[DSV4CacheDebug] hybrid_insert_key cp_active=0 batch=%d key_index=%zu key=%ld "
+                            "slots=%s",
+                            batch_id,
+                            i,
+                            full_keys[i],
+                            previewVector(group_slots).c_str());
+                    }
                     shared_block_cache_->put(full_keys[i], group_slots, insert_info.is_resident);
                 }
             }
@@ -405,6 +487,18 @@ void HybridKVCacheAllocator::insertIntoCache(const InsertInfo& insert_info) {
         }
         const size_t token_len = token_ids.size() - 1;
 
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_insert_begin cp_active=1 batch=%d cp_size=%d full_keys=%zu "
+                             "full_preview=%s cp_keys=%zu cp_preview=%s token_len=%zu",
+                             batch_id,
+                             cp_mapper->cpSize(),
+                             full_keys.size(),
+                             previewVector(full_keys).c_str(),
+                             cp_keys.size(),
+                             previewVector(cp_keys).c_str(),
+                             token_len);
+        }
+
         for (int gid = 0; gid < group_nums; ++gid) {
             const int            raw_group_seq = kv_cache_groups_[static_cast<size_t>(gid)]->seqSizePerBlock();
             const auto           group_type    = static_cast<size_t>(gid) < config_.group_types.size() ?
@@ -421,6 +515,23 @@ void HybridKVCacheAllocator::insertIntoCache(const InsertInfo& insert_info) {
             const auto&  blocks          = kv_cache_resource->blocks(batch_id, gid);
             const size_t loop_end        = std::min(n, blocks.size());
 
+            if (kvCacheDebugLogEnabled()) {
+                RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_insert_group batch=%d gid=%d type=%s gp_sharded=%d "
+                                 "raw_group_seq=%d effective_group_seq=%d src_keys=%zu src_preview=%s "
+                                 "blocks=%zu full_blocks_num=%zu loop_end=%zu",
+                                 batch_id,
+                                 gid,
+                                 cacheGroupTypeName(group_type),
+                                 gp_sharded,
+                                 raw_group_seq,
+                                 group_seq_size,
+                                 src_keys.size(),
+                                 previewVector(src_keys).c_str(),
+                                 blocks.size(),
+                                 full_blocks_num,
+                                 loop_end);
+            }
+
             // Reverse iterate so prefix-base keys land at MRU end (matches non-CP path).
             for (size_t pos = loop_end; pos > 0; --pos) {
                 const size_t i = pos - 1;
@@ -429,6 +540,17 @@ void HybridKVCacheAllocator::insertIntoCache(const InsertInfo& insert_info) {
                 }
                 std::vector<BlockIdxType> group_slots(static_cast<size_t>(group_nums), NULL_BLOCK_IDX);
                 group_slots[static_cast<size_t>(gid)] = blocks[i];
+                if (kvCacheDebugLogEnabled()) {
+                    RTP_LLM_LOG_INFO("[DSV4CacheDebug] hybrid_insert_key cp_active=1 batch=%d gid=%d type=%s "
+                                     "key_index=%zu key=%ld block=%d gp_sharded=%d",
+                                     batch_id,
+                                     gid,
+                                     cacheGroupTypeName(group_type),
+                                     i,
+                                     src_keys[i],
+                                     blocks[i],
+                                     gp_sharded);
+                }
                 shared_block_cache_->put(src_keys[i], group_slots, insert_info.is_resident);
             }
         }

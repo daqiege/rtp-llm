@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/FullKVCacheGroup.h"
+#include "rtp_llm/cpp/cache/KVCacheDebug.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
@@ -48,16 +49,46 @@ MatchResult FullKVCacheGroup::match(const CacheKeysType& cache_keys) {
         return final_result;
     }
 
-    for (const auto& cache_key : cache_keys) {
-        auto block_idx = shared_cache_->matchGroup(cache_key, group_id_);
+    if (kvCacheDebugLogEnabled()) {
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] full_group_match_begin gid=%d key_count=%zu keys=%s",
+                         group_id_,
+                         cache_keys.size(),
+                         previewVector(cache_keys).c_str());
+    }
+
+    for (size_t i = 0; i < cache_keys.size(); ++i) {
+        const auto cache_key = cache_keys[i];
+        auto       block_idx = shared_cache_->matchGroup(cache_key, group_id_);
         if (isNullBlockIdx(block_idx)) {
+            if (kvCacheDebugLogEnabled()) {
+                RTP_LLM_LOG_INFO("[DSV4CacheDebug] full_group_match_miss gid=%d key_index=%zu key=%ld "
+                                 "reuse_blocks_before_miss=%zu",
+                                 group_id_,
+                                 i,
+                                 cache_key,
+                                 final_result.reuse_blocks);
+            }
             break;
+        }
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] full_group_match_hit gid=%d key_index=%zu key=%ld block=%d",
+                             group_id_,
+                             i,
+                             cache_key,
+                             block_idx);
         }
         final_result.reuse_blocks++;
         final_result.block_indices.push_back(block_idx);
     }
 
     final_result.reuse_length = final_result.reuse_blocks * seqSizePerBlock();
+    if (kvCacheDebugLogEnabled()) {
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] full_group_match_end gid=%d reuse_blocks=%zu reuse_length=%zu blocks=%s",
+                         group_id_,
+                         final_result.reuse_blocks,
+                         final_result.reuse_length,
+                         previewVector(final_result.block_indices).c_str());
+    }
     return final_result;
 }
 

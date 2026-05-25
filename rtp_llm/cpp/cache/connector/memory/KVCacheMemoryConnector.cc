@@ -2,12 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
-#include <strings.h>
 
 #include "rtp_llm/cpp/cache/BlockPool.h"
 #include "rtp_llm/cpp/cache/BlockPoolConfigHelper.h"
+#include "rtp_llm/cpp/cache/KVCacheDebug.h"
 #include "rtp_llm/cpp/cache/connector/memory/MemoryAsyncContext.h"
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/KVCacheAllocator.h"
@@ -19,17 +18,6 @@
 
 namespace rtp_llm {
 namespace {
-
-bool kvCacheDebugLogEnabled() {
-    static const bool enabled = []() {
-        const char* value = std::getenv("KV_CACHE_DEBUG_LOG");
-        if (value == nullptr) {
-            return false;
-        }
-        return strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0 || strcasecmp(value, "on") == 0;
-    }();
-    return enabled;
-}
 
 const char* backingTypeName(CacheBackingType backing_type) {
     return backing_type == CacheBackingType::MEMORY ? "MEMORY" : "DISK";
@@ -602,10 +590,12 @@ std::shared_ptr<AsyncMatchContext> KVCacheMemoryConnector::asyncMatch(const std:
     autil::ScopedTime2 timer;
 
     if (kvCacheDebugLogEnabled()) {
-        RTP_LLM_LOG_INFO("memory cache asyncMatch begin: cache_keys=%zu already_reuse=%zu cache_size=%zu",
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_match_begin: cache_keys=%zu already_reuse=%zu cache_size=%zu "
+                         "keys=%s",
                          cache_keys_size,
                          already_reuse_num,
-                         block_cache_ ? block_cache_->size() : 0);
+                         block_cache_ ? block_cache_->size() : 0,
+                         previewVector(cache_keys).c_str());
     }
 
     // matched_num must end at a key that satisfies BOTH:
@@ -621,13 +611,43 @@ std::shared_ptr<AsyncMatchContext> KVCacheMemoryConnector::asyncMatch(const std:
         const auto cache_key    = cache_keys.at(i);
         const auto match_result = block_cache_->match(static_cast<CacheKeyType>(cache_key));
         if (match_result.backing_type == CacheBackingType::MEMORY && isNullBlockIdx(match_result.matched_index)) {
+            if (kvCacheDebugLogEnabled()) {
+                RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_match_key key_index=%zu key=%ld result=MISS backing=%s "
+                                 "matched_num=%zu break=1",
+                                 i,
+                                 cache_key,
+                                 backingTypeName(match_result.backing_type),
+                                 matched_num);
+            }
             break;  // only continuous prefix
         }
         if (match_result.backing_type == CacheBackingType::DISK && match_result.disk_slot < 0) {
+            if (kvCacheDebugLogEnabled()) {
+                RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_match_key key_index=%zu key=%ld result=MISS backing=%s "
+                                 "disk_slot=%d matched_num=%zu break=1",
+                                 i,
+                                 cache_key,
+                                 backingTypeName(match_result.backing_type),
+                                 match_result.disk_slot,
+                                 matched_num);
+            }
             break;
         }
-        matched_disk = matched_disk || match_result.backing_type == CacheBackingType::DISK;
-        if (match_result.is_complete && gpuBlocksAllValid(layer_attn_block_ids, slots, i)) {
+        matched_disk                    = matched_disk || match_result.backing_type == CacheBackingType::DISK;
+        const bool gpu_blocks_all_valid = gpuBlocksAllValid(layer_attn_block_ids, slots, i);
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_match_key key_index=%zu key=%ld result=HIT backing=%s "
+                             "mem_block=%d disk_slot=%d complete=%d gpu_blocks_all_valid=%d matched_num_before=%zu",
+                             i,
+                             cache_key,
+                             backingTypeName(match_result.backing_type),
+                             match_result.matched_index,
+                             match_result.disk_slot,
+                             match_result.is_complete,
+                             gpu_blocks_all_valid,
+                             matched_num);
+        }
+        if (match_result.is_complete && gpu_blocks_all_valid) {
             matched_num = i + 1;
         }
     }
@@ -637,7 +657,7 @@ std::shared_ptr<AsyncMatchContext> KVCacheMemoryConnector::asyncMatch(const std:
                           cache_keys_size,
                           already_reuse_num);
         if (kvCacheDebugLogEnabled()) {
-            RTP_LLM_LOG_INFO("memory cache asyncMatch none: cache_keys=%zu already_reuse=%zu matched=%zu "
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_match_none: cache_keys=%zu already_reuse=%zu matched=%zu "
                              "cache_size=%zu",
                              cache_keys_size,
                              already_reuse_num,
@@ -667,8 +687,8 @@ std::shared_ptr<AsyncMatchContext> KVCacheMemoryConnector::asyncMatch(const std:
                       matched_num,
                       cache_keys_size);
     if (kvCacheDebugLogEnabled()) {
-        RTP_LLM_LOG_INFO("memory cache asyncMatch hit: cache_keys=%zu already_reuse=%zu matched=%zu read_start=%d "
-                         "read_blocks=%d matched_disk=%d cache_size=%zu",
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_match_hit: cache_keys=%zu already_reuse=%zu matched=%zu "
+                         "read_start=%d read_blocks=%d matched_disk=%d cache_size=%zu",
                          cache_keys_size,
                          already_reuse_num,
                          matched_num,
@@ -986,6 +1006,14 @@ KVCacheMemoryConnector::buildCopyPlanForWrite(const CacheKeysType&              
     std::vector<CopyInfoPerKey> copy_infos;
     copy_infos.reserve(write_num);
 
+    if (kvCacheDebugLogEnabled()) {
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_write_plan_begin start=%d write_num=%d total_keys=%zu keys=%s",
+                         start_index,
+                         write_num,
+                         cache_keys.size(),
+                         previewVector(cache_keys).c_str());
+    }
+
     // Hybrid-attn support:
     // We allow writing "partial" keys (incomplete KV) to keep prefix continuity,
     // BUT the final written key MUST be "complete" (complete KV on all layers),
@@ -1018,6 +1046,15 @@ KVCacheMemoryConnector::buildCopyPlanForWrite(const CacheKeysType&              
         copy_info.mem_block   = NULL_BLOCK_IDX;
         copy_info.gpu_blocks  = std::move(gpu_blocks);
         copy_info.is_complete = is_complete;
+        if (kvCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_write_plan_key key_index=%d key=%ld complete=%d "
+                             "null_gpu_blocks=%zu gpu_blocks=%s",
+                             i,
+                             cache_key,
+                             is_complete,
+                             null_block_num,
+                             previewVector(copy_info.gpu_blocks).c_str());
+        }
         copy_infos.emplace_back(std::move(copy_info));
     }
 
@@ -1032,6 +1069,17 @@ KVCacheMemoryConnector::buildCopyPlanForWrite(const CacheKeysType&              
     // drop keys behind the last complete key
     const size_t keep_cnt = static_cast<size_t>(last_complete_index - start_index + 1);
     copy_infos.resize(keep_cnt);
+    if (kvCacheDebugLogEnabled()) {
+        std::vector<CacheKeyType> kept_keys;
+        kept_keys.reserve(copy_infos.size());
+        for (const auto& copy_info : copy_infos) {
+            kept_keys.push_back(copy_info.cache_key);
+        }
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_write_plan_keep last_complete_index=%d keep_cnt=%zu kept_keys=%s",
+                         last_complete_index,
+                         keep_cnt,
+                         previewVector(kept_keys).c_str());
+    }
 
     if (isDualPool() && !incomplete_pool_) {
         const auto before = copy_infos.size();
@@ -2060,6 +2108,17 @@ void KVCacheMemoryConnector::putToCache(const MemoryBlockCache::CacheItem& item)
 }
 
 void KVCacheMemoryConnector::putToCache(CopyInfoPerKey& copy_info) {
+    if (kvCacheDebugLogEnabled()) {
+        RTP_LLM_LOG_INFO("[DSV4CacheDebug] memory_put_copy_info key=%ld backing=%s mem_block=%d disk_slot=%d "
+                         "complete=%d request_released=%d gpu_blocks=%s",
+                         copy_info.cache_key,
+                         backingTypeName(copy_info.backing_type),
+                         copy_info.mem_block,
+                         copy_info.disk_slot,
+                         copy_info.is_complete,
+                         copy_info.request_released,
+                         previewVector(copy_info.gpu_blocks).c_str());
+    }
     const auto                      kind = blockKindFromComplete(copy_info.is_complete);
     MemoryDiskBlockCache::CacheItem item;
     item.cache_key    = copy_info.cache_key;
