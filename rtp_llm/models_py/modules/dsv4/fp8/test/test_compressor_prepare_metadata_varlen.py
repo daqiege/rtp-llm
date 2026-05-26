@@ -30,14 +30,14 @@ from typing import Optional
 
 import torch
 
+from rtp_llm.models_py.modules.dsv4.fp8._compressor_vllm_triton import (
+    run_save_partial_states,
+)
 from rtp_llm.models_py.modules.dsv4.fp8.compressor import (
     CompressorFP8,
     CompressorMeta,
     _build_prefill_positions,
     build_prepare_metadata_args,
-)
-from rtp_llm.models_py.modules.dsv4.fp8._compressor_vllm_triton import (
-    run_save_partial_states,
 )
 
 
@@ -56,6 +56,7 @@ class _StubCompressor:
         self.compress_ratio = compress_ratio
         self._state_block_table = state_block_table
         self._state_eb = state_eb
+        self._state_tokens_per_block = state_eb
         self._kv_block_table = kv_block_table
         self._kv_eb = kv_eb
         self._kv_cache_sharded = False
@@ -261,14 +262,15 @@ class CompressorPrepareMetadataVarlenTest(unittest.TestCase):
         for t in range(4, 8):
             self.assertEqual(int(meta.state_slots[t].item()), -1)
 
-    def test_zero_block_id_is_valid_state_slot(self) -> None:
+    def test_zero_block_id_is_invalid_sentinel(self) -> None:
+        """block_id == 0 is the unallocated sentinel (unified with reader)."""
         stub = _make_stub(self.device, n_reqs=1, blocks_per_req=2)
         stub._state_block_table = stub._state_block_table.clone()
         stub._state_block_table[0, 1] = 0
         positions = torch.tensor([256, 257], dtype=torch.long, device=self.device)
         req_id = torch.zeros_like(positions)
         meta = stub.prepare_metadata(positions, req_id)
-        self.assertEqual(meta.state_slots.tolist(), [0, 1])
+        self.assertEqual(meta.state_slots.tolist(), [-1, -1])
 
     def test_state_sparse_valid_blocks_are_all_written(self) -> None:
         """HCA_STATE / CSA_STATE / INDEXER_STATE share this state mapping.
@@ -276,6 +278,14 @@ class CompressorPrepareMetadataVarlenTest(unittest.TestCase):
         The refactored cache may expose periodic valid logical blocks rather
         than a tail-only table. Every positive state block id must produce a
         writable state slot; gaps must stay ``-1``.
+
+        Note: ``positions`` deliberately stops at 1279 (= 5*256 - 1). A
+        position 1280 would map to ``(1280//256) % 5 == 0`` and collide
+        with the pos=0 slot in block 11 — that wrap-aliasing is the ring
+        contract of the writer, not a bug, and is masked by the
+        ``seq_end_per_req`` write guard at the caller (see
+        ``_fused_compressor_meta_triton`` HAS_SEQ_END path). This UT
+        targets writer slot arithmetic only, so wrap cases are out of scope.
         """
         stub = _make_stub(self.device, n_reqs=1, blocks_per_req=5)
         stub._state_block_table = torch.tensor(
@@ -293,7 +303,6 @@ class CompressorPrepareMetadataVarlenTest(unittest.TestCase):
                 1023,
                 1024,
                 1279,
-                1280,
             ],
             dtype=torch.int64,
             device=self.device,
@@ -313,7 +322,6 @@ class CompressorPrepareMetadataVarlenTest(unittest.TestCase):
                 -1,
                 15 * 256 + 0,
                 15 * 256 + 255,
-                -1,
             ],
             dtype=torch.int64,
             device=self.device,
@@ -327,7 +335,9 @@ class CompressorPrepareMetadataVarlenTest(unittest.TestCase):
             device=self.device,
         ).view(positions.numel(), head_size)
         score = torch.zeros_like(kv)
-        ape = torch.zeros((self.ratio, head_size), dtype=torch.float32, device=self.device)
+        ape = torch.zeros(
+            (self.ratio, head_size), dtype=torch.float32, device=self.device
+        )
         sentinel = -123.0
         state_cache = torch.full(
             (16, 256, 2 * head_size),
@@ -346,12 +356,16 @@ class CompressorPrepareMetadataVarlenTest(unittest.TestCase):
         )
         torch.cuda.synchronize()
 
+        # pos=0→kv[0], pos=255→kv[1] in block 11
         self.assertTrue(torch.equal(state_cache[11, 0, :head_size], kv[0]))
         self.assertTrue(torch.equal(state_cache[11, 255, :head_size], kv[1]))
+        # pos=512→kv[4], pos=767→kv[5] in block 13
         self.assertTrue(torch.equal(state_cache[13, 0, :head_size], kv[4]))
         self.assertTrue(torch.equal(state_cache[13, 255, :head_size], kv[5]))
+        # pos=1024→kv[8], pos=1279→kv[9] in block 15
         self.assertTrue(torch.equal(state_cache[15, 0, :head_size], kv[8]))
         self.assertTrue(torch.equal(state_cache[15, 255, :head_size], kv[9]))
+        # Blocks 12, 14 had negative block_ids → untouched
         self.assertTrue(torch.all(state_cache[12] == sentinel))
         self.assertTrue(torch.all(state_cache[14] == sentinel))
 

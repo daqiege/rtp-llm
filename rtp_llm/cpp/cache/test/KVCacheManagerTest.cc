@@ -114,8 +114,9 @@ static ModelConfig makeDSV4ManagerFlashModelConfig() {
 
 static CacheConfig makeCompactDSV4ManagerConfig(uint32_t block_num = 16) {
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(makeDSV4ManagerFlashModelConfig(), pc);
-    config.block_num         = block_num;
+    auto              config =
+        HybridPoolConfigCreator::createConfig(makeDSV4ManagerFlashModelConfig(), pc, KVCacheConfig{}, false, 0);
+    config.block_num                        = block_num;
     config.non_full_addition_kvcache_blocks = 0;
     config.group_block_nums.assign(config.groupNums(), block_num);
     return config;
@@ -125,8 +126,9 @@ static CacheConfig makeCompactDSV4ManagerConfig(uint32_t block_num = 16) {
 // groups use a large paged pool, while SWA groups use a small fixed pool.
 static CacheConfig makeDSV4ConfigWithConcurrencyPool(uint32_t full_block_num, uint32_t swa_batch_size) {
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(makeDSV4ManagerFlashModelConfig(), pc);
-    config.block_num         = full_block_num;
+    auto              config =
+        HybridPoolConfigCreator::createConfig(makeDSV4ManagerFlashModelConfig(), pc, KVCacheConfig{}, false, 0);
+    config.block_num                        = full_block_num;
     config.non_full_addition_kvcache_blocks = 0;
     for (int gid = 0; gid < config.groupNums(); ++gid) {
         config.group_block_nums[gid] = (gid < 3) ? full_block_num : (2u * swa_batch_size);
@@ -225,13 +227,13 @@ TEST_F(KVCacheManagerTest, DSV4IndependentPoolsUsePrefillPinnedCpuBackingOnly) {
         PDSepConfig pd_sep_config;
         pd_sep_config.role_type = role_type;
         auto cache_manager      = std::make_shared<KVCacheManager>(config,
-                                                               /*warmup=*/false,
-                                                               nullptr,
-                                                               KVCacheConfig{},
-                                                               ParallelismConfig{},
-                                                               RuntimeConfig{},
-                                                               SpeculativeExecutionConfig{},
-                                                               pd_sep_config);
+                                                              /*warmup=*/false,
+                                                              nullptr,
+                                                              KVCacheConfig{},
+                                                              ParallelismConfig{},
+                                                              RuntimeConfig{},
+                                                              SpeculativeExecutionConfig{},
+                                                              pd_sep_config);
         ASSERT_TRUE(cache_manager->init());
 
         auto allocator = std::dynamic_pointer_cast<HybridPoolKVCacheAllocator>(cache_manager->allocator_);
@@ -239,7 +241,7 @@ TEST_F(KVCacheManagerTest, DSV4IndependentPoolsUsePrefillPinnedCpuBackingOnly) {
         ASSERT_EQ(allocator->groupBlockPools().size(), config.group_region_names.size());
 
         for (size_t gid = 0; gid < allocator->groupBlockPools().size(); ++gid) {
-            const auto region_name = config.group_region_names[gid];
+            const auto region_name  = config.group_region_names[gid];
             const bool state_region = region_name == KVCacheRegionName::INDEXER_STATE
                                       || region_name == KVCacheRegionName::CSA_STATE
                                       || region_name == KVCacheRegionName::HCA_STATE;

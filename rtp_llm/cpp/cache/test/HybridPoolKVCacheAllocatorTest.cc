@@ -149,7 +149,7 @@ static ModelConfig makeProModelConfig() {
 static CacheConfig makeDSV4HybridPoolConfig(uint32_t block_num = 200) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
     config.block_num         = block_num;
     return config;
 }
@@ -246,8 +246,8 @@ public:
         return nullptr;
     }
 
-    std::shared_ptr<StoreContext>
-    storeBuffers(const std::vector<std::shared_ptr<RequestBlockBuffer>>&, int64_t) override {
+    std::shared_ptr<StoreContext> storeBuffers(const std::vector<std::shared_ptr<RequestBlockBuffer>>&,
+                                               int64_t) override {
         return nullptr;
     }
 
@@ -915,7 +915,7 @@ TEST_F(HybridPoolKVCacheAllocatorTest, DSV4StateRegionPoolsOnGpuWhenStateBudgetZ
 TEST_F(HybridPoolKVCacheAllocatorTest, DSV4ConfigSplitsStateBytesOutOfSwaAccumulator) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
 
     ASSERT_EQ(config.groupNums(), 7);
     ASSERT_EQ(config.group_region_names.size(), 7u);
@@ -948,7 +948,7 @@ TEST_F(HybridPoolKVCacheAllocatorTest, DSV4ConfigSplitsStateBytesOutOfSwaAccumul
 TEST_F(HybridPoolKVCacheAllocatorTest, DSV4FinalizeBlockNumsHonorsStateGlobalBlockNum) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
     // Env > 0 simulation: STATE on pinned CPU, addition headroom must NOT
     // appear in fixed_pool_reserve_bytes.
     config.state_pool_uses_pinned_cpu = true;
@@ -985,7 +985,7 @@ TEST_F(HybridPoolKVCacheAllocatorTest, DSV4FinalizeBlockNumsHonorsStateGlobalBlo
 TEST_F(HybridPoolKVCacheAllocatorTest, DSV4FinalizeBlockNumsLegacyOverloadStillWorks) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
 
     RuntimeConfig rt;
     config.finalizeBlockNums(/*global_block_num=*/123, rt);  // legacy one-arg overload
@@ -1004,7 +1004,7 @@ TEST_F(HybridPoolKVCacheAllocatorTest, DSV4FinalizeBlockNumsLegacyOverloadStillW
 TEST_F(HybridPoolKVCacheAllocatorTest, DSV4FinalizeBlockNumsStateBudgetDecouplesFromHbm) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
     ASSERT_GT(config.state_block_size_bytes, 0u);
     config.state_pool_uses_pinned_cpu = true;  // env>0 simulation
 
@@ -1037,7 +1037,7 @@ TEST_F(HybridPoolKVCacheAllocatorTest, DSV4FinalizeBlockNumsStateBudgetDecouples
 TEST_F(HybridPoolKVCacheAllocatorTest, DSV4StateBudgetZeroMatchesHbmBlockNum) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
 
     RuntimeConfig rt;
     // env=0 → state_block_num falls back to global_block_num.
@@ -1057,7 +1057,7 @@ TEST_F(HybridPoolKVCacheAllocatorTest, DSV4StateBudgetZeroMatchesHbmBlockNum) {
 TEST_F(HybridPoolKVCacheAllocatorTest, DSV4StateBudgetTooSmallTriggersCheck) {
     auto              mc = makeProModelConfig();
     ParallelismConfig pc;
-    auto              config = HybridPoolConfigCreator::createConfig(mc, pc);
+    auto              config = HybridPoolConfigCreator::createConfig(mc, pc, KVCacheConfig{}, false, 0);
     ASSERT_GT(config.state_block_size_bytes, 0u);
 
     // Compute a budget that yields zero blocks: anything < state_block_size_bytes.

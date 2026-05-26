@@ -264,8 +264,9 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
     // Without this, CudaGraphRunner inside the warmup executor sees
     // kv_cache_group_num_=0 and skips per-group block_table setup.
     {
-        auto cfg            = CacheConfigCreator::createBasicConfig(model_config_, parallelism_config, kv_cache_config);
-        kv_cache_group_num_ = cfg.groupNums();
+        auto cfg = CacheConfigCreator::createBasicConfig(
+            model_config_, parallelism_config, kv_cache_config, false, sp_config.gen_num_per_cycle);
+        kv_cache_group_num_      = cfg.groupNums();
         kv_cache_layer_to_group_ = cfg.layer_to_group_id;
     }
     executor_.reset(new NormalExecutor(
@@ -291,9 +292,15 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
     fake_input->generate_config->calculate_loss       = int(runtime_config.warm_up_with_loss);
     rtp_llm::setTraceMemory(true);
 
-    auto cache_config = CacheConfigCreator::createBasicConfig(model_config_, parallelism_config, kv_cache_config);
-    cache_config.seq_size_per_block = model_config_.attn_config.tokens_per_block;
-    cache_config.block_num          = 5;
+    auto cache_config = CacheConfigCreator::createBasicConfig(
+        model_config_, parallelism_config, kv_cache_config, false, sp_config.gen_num_per_cycle);
+    // Do NOT override seq_size_per_block here. createBasicConfig already
+    // returns the correct value: model_config.attn_config.tokens_per_block
+    // for non-DSV4 (via SingleConfigCreator / HybridConfigCreator), and the
+    // 256-token physical block for DSV4 (via DSV4CacheConfigHelper). Forcing
+    // it back to attn_config.tokens_per_block would clobber DSV4's promoted
+    // value when the user passed --seq_size_per_block < 256.
+    cache_config.block_num = 5;
     // Snapshot hybrid-cache group info from the warmup cache_config so that the
     // NormalExecutor → PyWrappedModel → CudaGraphRunner created below sees the
     // real kv_cache_group_num_ / kv_cache_layer_to_group_.  Without this the
@@ -381,7 +388,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                                       runtime_config,
                                                                       sp_config,
                                                                       pd_sep_config);
-        resource_context_.role_type = pd_sep_config.role_type;
+        resource_context_.role_type     = pd_sep_config.role_type;
         if (!resource_context_.cache_manager->init()) {
             RTP_LLM_FAIL("init kv cache manager failed");
         }
@@ -391,22 +398,21 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
         kv_cache_layer_to_group_ = cache_cfg.layer_to_group_id;
     } else {
         auto result = CacheConfigCreator::createConfig(
-            model_config_, parallelism_config, runtime_config, kv_cache_config, warm_up_result);
+            model_config_, parallelism_config, runtime_config, kv_cache_config, warm_up_result, sp_config);
         RTP_LLM_LOG_INFO("create cache manager with config %s", result.debugString().c_str());
         RTP_LLM_LOG_INFO("create cache manager with block nums %d, block size %ld KB",
                          result.block_num,
                          result.block_size_bytes / 1024);
         RTP_LLM_LOG_INFO("create cache manager with linear step %d", result.linear_step);
-        resource_context_.cache_manager = make_shared<KVCacheManager>(
-            result,
-            false,
-            metrics_reporter_,
-            kv_cache_config,
-            parallelism_config,
-            runtime_config,
-            SpeculativeExecutionConfig{},
-            pd_sep_config);
-        resource_context_.role_type = pd_sep_config.role_type;
+        resource_context_.cache_manager = make_shared<KVCacheManager>(result,
+                                                                      false,
+                                                                      metrics_reporter_,
+                                                                      kv_cache_config,
+                                                                      parallelism_config,
+                                                                      runtime_config,
+                                                                      SpeculativeExecutionConfig{},
+                                                                      pd_sep_config);
+        resource_context_.role_type     = pd_sep_config.role_type;
         if (!resource_context_.cache_manager->init()) {
             RTP_LLM_FAIL("init kv cache manager failed");
         }
