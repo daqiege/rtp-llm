@@ -163,6 +163,10 @@ private:
     bool                         gpuBlocksAllValid(const LayerAttnBlockIds&            layer_attn_block_ids,
                                                    const std::vector<LayerRegionSlot>& slots,
                                                    size_t                              key_index) const;
+    bool                         gpuBlocksForRoleAllValid(const LayerAttnBlockIds&            layer_attn_block_ids,
+                                                          const std::vector<LayerRegionSlot>& slots,
+                                                          size_t                              key_index,
+                                                          CacheBackingRole                    role) const;
 
     bool freeBlocks(const std::vector<BlockIdxType>& blocks, bool cache_free = true);
     void referenceBlocks(const std::vector<BlockIdxType>& blocks, bool cache_ref = true);

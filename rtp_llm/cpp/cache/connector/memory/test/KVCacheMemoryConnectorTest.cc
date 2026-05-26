@@ -2820,6 +2820,72 @@ TEST_F(KVCacheMemoryConnectorDualPoolTest, AsyncMatch_KvTailSplitAdvancesOnlyOnT
     EXPECT_EQ(tail_items, 1u);
 }
 
+TEST_F(KVCacheMemoryConnectorDualPoolTest, AsyncMatch_KvTailSplitSkipsTailCopyWhenTailGpuBlocksInvalid) {
+    ScopedEnv split_env("MEMORY_CACHE_KV_TAIL_SPLIT", "1");
+    auto cfg = createHybridCacheConfig(/*layer_num=*/2, /*block_num=*/10, /*seq_size_per_block=*/8, /*linear_step=*/4);
+    allocator_ = std::make_shared<HybridTypeKVCacheAllocator>(cfg, AllocationType::DEVICE);
+    ASSERT_TRUE(allocator_->init());
+    auto conn = createConnector(cfg);
+    ASSERT_TRUE(conn->useKvTailSplit());
+
+    CacheKeysType cache_keys{96001, 96002, 96003, 96999};
+    std::vector<std::vector<BlockIdxType>> full_blocks{{1, 1, 1, 1}, {2, 2, 2, 2}};
+    std::vector<std::vector<BlockIdxType>> swa_blocks{{NULL_BLOCK_IDX, NULL_BLOCK_IDX, 1, 1},
+                                                      {NULL_BLOCK_IDX, NULL_BLOCK_IDX, 2, 2}};
+    auto                                   res = makeHybridResource(cfg, cache_keys, full_blocks, swa_blocks);
+
+    auto kv_blks = conn->incomplete_pool_->malloc(3);
+    ASSERT_EQ(kv_blks.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        MemoryDiskBlockCache::CacheItem item;
+        item.cache_key    = cache_keys[i];
+        item.backing_role = CacheBackingRole::KV;
+        item.backing_type = CacheBackingType::MEMORY;
+        item.block_index  = static_cast<BlockIdxType>(kv_blks[i]);
+        item.is_complete  = false;
+        ASSERT_TRUE(conn->block_cache_->putCommitted(item).first);
+        conn->incomplete_pool_->blockCacheReference({static_cast<BlockIdxType>(kv_blks[i])});
+        conn->incomplete_pool_->requestFree({kv_blks[i]});
+    }
+
+    auto tail_blks = conn->complete_pool_->malloc(2);
+    ASSERT_EQ(tail_blks.size(), 2u);
+    for (size_t i : {0u, 2u}) {
+        MemoryDiskBlockCache::CacheItem tail;
+        tail.cache_key    = cache_keys[i];
+        tail.backing_role = CacheBackingRole::TAIL;
+        tail.backing_type = CacheBackingType::MEMORY;
+        tail.block_index  = static_cast<BlockIdxType>(tail_blks[i == 0 ? 0 : 1]);
+        tail.is_complete  = true;
+        ASSERT_TRUE(conn->block_cache_->putCommitted(tail).first);
+        conn->complete_pool_->blockCacheReference({tail.block_index});
+        conn->complete_pool_->requestFree({static_cast<size_t>(tail.block_index)});
+    }
+
+    auto meta      = std::make_shared<TestReadMeta>(true);
+    auto match_ctx = conn->asyncMatch(res, meta);
+    ASSERT_NE(match_ctx, nullptr);
+    EXPECT_EQ(match_ctx->matchedBlockCount(), 3u);
+
+    auto memory_ctx = std::dynamic_pointer_cast<MemoryAsyncMatchContext>(match_ctx);
+    ASSERT_NE(memory_ctx, nullptr);
+    auto plan = std::static_pointer_cast<KVCacheMemoryConnector::CopyPlan>(memory_ctx->readCopyPlan());
+    ASSERT_NE(plan, nullptr);
+
+    size_t kv_items   = 0;
+    size_t tail_items = 0;
+    for (const auto& info : plan->copy_infos) {
+        if (info.backing_role == CacheBackingRole::KV) {
+            ++kv_items;
+        } else if (info.backing_role == CacheBackingRole::TAIL) {
+            ++tail_items;
+            EXPECT_EQ(info.cache_key, cache_keys[2]);
+        }
+    }
+    EXPECT_EQ(kv_items, 3u);
+    EXPECT_EQ(tail_items, 1u);
+}
+
 TEST_F(KVCacheMemoryConnectorDualPoolTest, AsyncMatch_StopsOnDoubleMiss) {
     auto cfg = createHybridCacheConfig(/*layer_num=*/2, /*block_num=*/10, /*seq_size_per_block=*/8, /*linear_step=*/4);
     allocator_ = std::make_shared<HybridTypeKVCacheAllocator>(cfg, AllocationType::DEVICE);

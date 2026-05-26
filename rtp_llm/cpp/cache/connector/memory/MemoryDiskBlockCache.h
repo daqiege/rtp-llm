@@ -128,7 +128,8 @@ private:
     void                               insertEvictKeyLocked(const CacheItem& item);
     void                               eraseEvictKeyLocked(const CacheItem& item);
     void                               touchLocked(CacheItem& item);
-    std::optional<CacheItem>           oldestFromSetLocked(std::set<EvictKey>& eviction_set);
+    std::optional<CacheItem>           oldestFromSetLocked(std::set<EvictKey>& eviction_set,
+                                                           bool                single_backing_eviction = false);
     std::optional<CacheItem>           popOldestEvictableLocked(CacheBlockKind kind);
     std::vector<CacheItem>             removeBackingLocked(CacheKeyType cache_key, CacheBackingRole role);
     std::optional<CacheItem>           findBackingLocked(CacheKeyType cache_key, CacheBackingRole role) const;

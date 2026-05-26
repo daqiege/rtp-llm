@@ -98,12 +98,20 @@ static int envIntValue(const char* name, int default_value) {
     if (value == nullptr || *value == '\0') {
         return default_value;
     }
-    char* end = nullptr;
-    long  parsed = std::strtol(value, &end, 10);
-    if (end == value) {
+    bool negative = false;
+    if (*value == '+' || *value == '-') {
+        negative = *value == '-';
+        ++value;
+    }
+    if (*value < '0' || *value > '9') {
         return default_value;
     }
-    return static_cast<int>(parsed);
+    int parsed = 0;
+    while (*value >= '0' && *value <= '9') {
+        parsed = parsed * 10 + (*value - '0');
+        ++value;
+    }
+    return negative ? -parsed : parsed;
 }
 
 static double envDoubleValue(const char* name, double default_value) {
@@ -111,12 +119,32 @@ static double envDoubleValue(const char* name, double default_value) {
     if (value == nullptr || *value == '\0') {
         return default_value;
     }
-    char*  end = nullptr;
-    double parsed = std::strtod(value, &end);
-    if (end == value) {
+    bool negative = false;
+    if (*value == '+' || *value == '-') {
+        negative = *value == '-';
+        ++value;
+    }
+    bool   parsed_any = false;
+    double parsed     = 0.0;
+    while (*value >= '0' && *value <= '9') {
+        parsed     = parsed * 10.0 + static_cast<double>(*value - '0');
+        parsed_any = true;
+        ++value;
+    }
+    if (*value == '.') {
+        ++value;
+        double scale = 0.1;
+        while (*value >= '0' && *value <= '9') {
+            parsed += static_cast<double>(*value - '0') * scale;
+            scale *= 0.1;
+            parsed_any = true;
+            ++value;
+        }
+    }
+    if (!parsed_any) {
         return default_value;
     }
-    return parsed;
+    return negative ? -parsed : parsed;
 }
 
 KVCacheMemoryConnector::KVCacheMemoryConnector(const CacheConfig&                       cache_config,
@@ -815,6 +843,33 @@ bool KVCacheMemoryConnector::gpuBlocksAllValid(const LayerAttnBlockIds&         
     return true;
 }
 
+bool KVCacheMemoryConnector::gpuBlocksForRoleAllValid(const LayerAttnBlockIds&            layer_attn_block_ids,
+                                                      const std::vector<LayerRegionSlot>& slots,
+                                                      size_t                              key_index,
+                                                      CacheBackingRole                    role) const {
+    for (const auto& slot : slots) {
+        if (isKvRole(role) && !isFullOnlySlot(slot)) {
+            continue;
+        }
+        if (isTailRole(role) && isFullOnlySlot(slot)) {
+            continue;
+        }
+        const auto layer = static_cast<size_t>(slot.layer_id);
+        const auto attn  = static_cast<size_t>(slot.region_name);
+        if (layer >= layer_attn_block_ids.size() || attn >= layer_attn_block_ids[layer].size()
+            || !layer_attn_block_ids[layer][attn]) {
+            return false;
+        }
+        if (key_index >= layer_attn_block_ids[layer][attn]->blocks().size()) {
+            return false;
+        }
+        if (isNullBlockIdx(layer_attn_block_ids[layer][attn]->blocks().at(key_index))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<AsyncContext> KVCacheMemoryConnector::asyncRead(const std::shared_ptr<KVCacheResource>&   resource,
                                                                 const std::shared_ptr<Meta>&              meta,
                                                                 const std::shared_ptr<AsyncMatchContext>& match_context,
@@ -970,6 +1025,12 @@ KVCacheMemoryConnector::buildCopyPlanForRead(const CacheKeysType&               
             }
 
             const auto gpu_blocks = make_gpu_blocks(i);
+            if (!gpuBlocksForRoleAllValid(layer_attn_block_ids, slots, i, CacheBackingRole::KV)) {
+                RTP_LLM_LOG_WARNING("build split copy plan for read failed, invalid kv gpu blocks, cache key: %ld",
+                                    cache_key);
+                success = false;
+                break;
+            }
             auto       kv_match   = block_cache_->matchAndMarkInFlight(cache_key, CacheBackingRole::KV);
             if (!kv_match.found) {
                 RTP_LLM_LOG_WARNING("build split copy plan for read failed, missing kv after mark, cache key: %ld",
@@ -998,7 +1059,7 @@ KVCacheMemoryConnector::buildCopyPlanForRead(const CacheKeysType&               
             }
             copy_infos.emplace_back(std::move(kv_info));
 
-            if (snapshot.has_tail) {
+            if (snapshot.has_tail && gpuBlocksForRoleAllValid(layer_attn_block_ids, slots, i, CacheBackingRole::TAIL)) {
                 auto tail_match = block_cache_->matchAndMarkInFlight(cache_key, CacheBackingRole::TAIL);
                 if (!tail_match.found) {
                     RTP_LLM_LOG_WARNING("build split copy plan for read failed, missing tail after mark, key: %ld",

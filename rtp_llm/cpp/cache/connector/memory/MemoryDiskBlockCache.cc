@@ -349,18 +349,12 @@ std::optional<MemoryDiskBlockCache::CacheItem> MemoryDiskBlockCache::popOldestEv
             selected = candidate;
         }
     };
-    consider(oldestFromSetLocked(memory_complete_lru_));
-    consider(oldestFromSetLocked(memory_incomplete_lru_));
-    consider(oldestFromSetLocked(disk_complete_lru_));
-    consider(oldestFromSetLocked(disk_incomplete_lru_));
+    consider(oldestFromSetLocked(memory_complete_lru_, /*single_backing_eviction=*/true));
+    consider(oldestFromSetLocked(memory_incomplete_lru_, /*single_backing_eviction=*/true));
+    consider(oldestFromSetLocked(disk_complete_lru_, /*single_backing_eviction=*/true));
+    consider(oldestFromSetLocked(disk_incomplete_lru_, /*single_backing_eviction=*/true));
     if (!selected.has_value()) {
         return std::nullopt;
-    }
-    if (selected->backing_role == CacheBackingRole::KV) {
-        auto it = items_.find(selected->cache_key);
-        if (it != items_.end() && it->second.tail.has_value()) {
-            return std::nullopt;
-        }
     }
     auto removed = removeBackingLocked(selected->cache_key, selected->backing_role);
     return removed.empty() ? std::nullopt : std::optional<CacheItem>(removed.front());
@@ -408,12 +402,6 @@ std::optional<MemoryDiskBlockCache::CacheItem> MemoryDiskBlockCache::popOldestEv
     }
     if (!selected.has_value()) {
         return std::nullopt;
-    }
-    if (selected->backing_role == CacheBackingRole::KV) {
-        auto it = items_.find(selected->cache_key);
-        if (it != items_.end() && it->second.tail.has_value()) {
-            return std::nullopt;
-        }
     }
     auto removed = removeBackingLocked(selected->cache_key, selected->backing_role);
     return removed.empty() ? std::nullopt : std::optional<CacheItem>(removed.front());
@@ -571,7 +559,7 @@ void MemoryDiskBlockCache::touchLocked(CacheItem& item) {
 }
 
 std::optional<MemoryDiskBlockCache::CacheItem>
-MemoryDiskBlockCache::oldestFromSetLocked(std::set<EvictKey>& eviction_set) {
+MemoryDiskBlockCache::oldestFromSetLocked(std::set<EvictKey>& eviction_set, bool single_backing_eviction) {
     for (auto evict_it = eviction_set.begin(); evict_it != eviction_set.end();) {
         const auto key     = *evict_it;
         auto       backing = findBackingLocked(key.cache_key, key.backing_role);
@@ -586,6 +574,10 @@ MemoryDiskBlockCache::oldestFromSetLocked(std::set<EvictKey>& eviction_set) {
         if (backing->backing_role == CacheBackingRole::KV) {
             auto item_it = items_.find(backing->cache_key);
             if (item_it != items_.end() && item_it->second.tail.has_value() && item_it->second.tail->in_flight_ref > 0) {
+                ++evict_it;
+                continue;
+            }
+            if (single_backing_eviction && item_it != items_.end() && item_it->second.tail.has_value()) {
                 ++evict_it;
                 continue;
             }

@@ -239,15 +239,46 @@ TEST(MemoryDiskBlockCacheTest, SplitKvEvictionAlsoRemovesTail) {
     EXPECT_FALSE(cache.contains(1));
 }
 
-TEST(MemoryDiskBlockCacheTest, NoArgEvictionDoesNotLeaveDanglingTail) {
+TEST(MemoryDiskBlockCacheTest, NoArgEvictionSkipsKvWithTailAndFindsNextCandidate) {
+    MemoryDiskBlockCache cache;
+    ASSERT_TRUE(cache.putCommitted(splitMemoryItem(1, 10, CacheBackingRole::KV)).first);
+    ASSERT_TRUE(cache.putCommitted(splitMemoryItem(1, 11, CacheBackingRole::TAIL)).first);
+    ASSERT_TRUE(cache.markInFlight(1, CacheBackingRole::TAIL, CacheBackingType::MEMORY, 11, -1));
+    ASSERT_TRUE(cache.putCommitted(splitMemoryItem(2, 20, CacheBackingRole::KV)).first);
+
+    auto evicted = cache.popOldestEvictable();
+    ASSERT_TRUE(evicted.has_value());
+    EXPECT_EQ(evicted->cache_key, 2);
+    EXPECT_EQ(evicted->backing_role, CacheBackingRole::KV);
+    EXPECT_TRUE(cache.contains(1, CacheBackingRole::KV));
+    EXPECT_TRUE(cache.contains(1, CacheBackingRole::TAIL));
+    cache.releaseInFlight(1, CacheBackingRole::TAIL, CacheBackingType::MEMORY, 11, -1);
+}
+
+TEST(MemoryDiskBlockCacheTest, NoArgEvictionCanDemoteByEvictingTail) {
     MemoryDiskBlockCache cache;
     ASSERT_TRUE(cache.putCommitted(splitMemoryItem(1, 10, CacheBackingRole::KV)).first);
     ASSERT_TRUE(cache.putCommitted(splitMemoryItem(1, 11, CacheBackingRole::TAIL)).first);
 
     auto evicted = cache.popOldestEvictable();
+    ASSERT_TRUE(evicted.has_value());
+    EXPECT_EQ(evicted->cache_key, 1);
+    EXPECT_EQ(evicted->backing_role, CacheBackingRole::TAIL);
+    EXPECT_TRUE(cache.contains(1, CacheBackingRole::KV));
+    EXPECT_FALSE(cache.contains(1, CacheBackingRole::TAIL));
+}
+
+TEST(MemoryDiskBlockCacheTest, NoArgEvictionReturnsEmptyWhenOnlyTailIsInFlight) {
+    MemoryDiskBlockCache cache;
+    ASSERT_TRUE(cache.putCommitted(splitMemoryItem(1, 10, CacheBackingRole::KV)).first);
+    ASSERT_TRUE(cache.putCommitted(splitMemoryItem(1, 11, CacheBackingRole::TAIL)).first);
+    ASSERT_TRUE(cache.markInFlight(1, CacheBackingRole::TAIL, CacheBackingType::MEMORY, 11, -1));
+
+    auto evicted = cache.popOldestEvictable();
     EXPECT_FALSE(evicted.has_value());
     EXPECT_TRUE(cache.contains(1, CacheBackingRole::KV));
     EXPECT_TRUE(cache.contains(1, CacheBackingRole::TAIL));
+    cache.releaseInFlight(1, CacheBackingRole::TAIL, CacheBackingType::MEMORY, 11, -1);
 }
 
 TEST(MemoryDiskBlockCacheTest, SplitTailInFlightPreventsDemotion) {
