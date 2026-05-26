@@ -339,6 +339,8 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         phase2_input_ids = visitor.generate_inputs[1].token_ids.cpu().int().tolist()
         self.assertEqual(phase2_input_ids, [7, 8, 128821, 271, 128822, 271])
         self.assertFalse(visitor.generate_inputs[1].generate_config.in_think_mode)
+        self.assertFalse(visitor.generate_inputs[0].generate_config.skip_prefill_cache_hit_metric)
+        self.assertTrue(visitor.generate_inputs[1].generate_config.skip_prefill_cache_hit_metric)
         self.assertNotIn(10, phase2_input_ids)
         self.assertNotIn(11, phase2_input_ids)
         self.assertEqual(

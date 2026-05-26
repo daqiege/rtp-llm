@@ -619,6 +619,7 @@ async def iter_real_model_stream_infer(
         if phase2_needed:
             phase2_config = _clone_generate_config(generate_config)
             phase2_config.in_think_mode = False
+            phase2_config.skip_prefill_cache_hit_metric = True
             if hasattr(phase2_config, "thinking"):
                 phase2_config.thinking = False
             # trace_id stays equal across phases so the dashscope log search

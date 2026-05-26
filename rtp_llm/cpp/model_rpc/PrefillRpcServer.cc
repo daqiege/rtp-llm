@@ -648,6 +648,19 @@ void PrefillRpcServer::reportPrefillRecentCacheKeyMetricsOnce(PrefillGenerateCon
         return;
     }
     prefill_context.recent_cache_key_metric_reported = true;
+    if (prefill_context.generate_input->generate_config
+        && prefill_context.generate_input->generate_config->skip_prefill_cache_hit_metric) {
+        if (prefillCacheDebugLogEnabled()) {
+            RTP_LLM_LOG_INFO("Prefill cache-key trace: event=skip_phase2 request_id=%ld request_key=%s token_num=%ld "
+                             "in_think_mode=%d max_thinking_tokens=%d",
+                             prefill_context.request_id,
+                             prefill_context.request_key.c_str(),
+                             prefill_context.generate_input->input_ids.numel(),
+                             prefill_context.generate_input->generate_config->in_think_mode,
+                             prefill_context.generate_input->generate_config->max_thinking_tokens);
+        }
+        return;
+    }
 
     const int seq_size_per_block = maga_init_params_.kv_cache_config.seq_size_per_block;
     auto      cache_keys = buildFullBlockCacheKeys(prefill_context.generate_input->input_ids, seq_size_per_block);

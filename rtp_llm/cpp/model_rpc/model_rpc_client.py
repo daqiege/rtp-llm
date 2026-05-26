@@ -146,6 +146,9 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.enable_remote_cache = (
         input_py.generate_config.enable_remote_cache
     )
+    generate_config_pb.skip_prefill_cache_hit_metric = (
+        input_py.generate_config.skip_prefill_cache_hit_metric
+    )
     trans_option_cast(
         generate_config_pb, input_py.generate_config, "trace_id", functools.partial(str)
     )

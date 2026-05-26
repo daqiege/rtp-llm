@@ -148,6 +148,7 @@ class GenerateConfig(BaseModel):
     batch_group_timeout: Optional[int] = None  # ms
 
     unique_key: str = ""
+    skip_prefill_cache_hit_metric: bool = False
 
     def gen_hash_value(self):
         cp = copy.copy(self)

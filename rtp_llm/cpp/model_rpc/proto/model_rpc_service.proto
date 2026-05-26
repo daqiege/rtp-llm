@@ -99,6 +99,7 @@ message GenerateConfigPB {
     google.protobuf.Int32Value force_batch = 55;
     google.protobuf.Int32Value batch_group_timeout = 56;
     string profile_trace_name = 57;
+    bool skip_prefill_cache_hit_metric = 58;
 }
 
 message MMPreprocessConfigPB {
