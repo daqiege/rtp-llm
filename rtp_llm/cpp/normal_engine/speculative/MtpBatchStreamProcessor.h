@@ -13,9 +13,20 @@ public:
                             const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
                             const CacheConfig&                 cache_config,
                             const SpeculativeExecutionConfig&  sp_config,
-                            bool                               warm_up):
-        NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, warm_up),
-        propose_step_(sp_config.gen_num_per_cycle) {}
+                            bool                               warm_up);
+
+    void applySpecGrammarConstraints(SamplerInputs&       inputs,
+                                     const StreamGroups&  stream_groups,
+                                     const torch::Tensor& draft_token_ids,
+                                     size_t               propose_step) const;
+
+    void applyDraftGrammarConstraints(torch::Tensor&       logits,
+                                      const StreamGroups&  stream_groups,
+                                      const torch::Tensor& draft_tokens_so_far,
+                                      int                  step_idx) const;
+
+    void batchAcceptSpecGrammarTokens(const StreamGroups&                          stream_groups,
+                                      const speculative::SpeculativeSamplerOutput& spec_output) const;
 
     absl::Status dispatchPrefill(const StreamGroups& stream_groups,
                                  const MergedOutput& prefill_output,

@@ -14,11 +14,15 @@
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPrompt.h"
 #include "rtp_llm/cpp/models/position_ids/PositionIdsGenerator.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
+#include <cstdint>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 
 namespace rtp_llm {
+
+class RtpGrammarMatcher;
 
 // WARNGING: buffer in generate stream should all be host to avoid gpu buffer hold more time (except kv cache)
 
@@ -98,11 +102,10 @@ public:
                    kmonitor::MetricsReporterPtr          metrics_reporter,
                    size_t                                extra_reserve_token_num = 0,
                    bool                                  pert_test               = false);
-    virtual ~GenerateStream() {
-        reportMetric();
-        releaseResource();
-        stream_magic_ = 0;
-    }
+    // Out-of-line: matcher_ is a std::unique_ptr<RtpGrammarMatcher> with a
+    // forward-declared element type. The unique_ptr destructor needs the
+    // complete definition, so we keep the dtor body in GenerateStream.cc.
+    virtual ~GenerateStream();
 
     bool isStreamAlive() const {
         return stream_magic_ == STREAM_MAGIC;
@@ -439,9 +442,17 @@ public:
         return logits_processor_list_;
     }
 
+    void addLogitsProcessor(BaseLogitsProcessorPtr processor) {
+        logits_processor_list_.push_back(std::move(processor));
+    }
+
     at::Generator getGenerator() {
         return generator_;
     }
+
+    BaseLogitsProcessor* findGrammarProcessor() const noexcept;
+    bool                    hasGrammarMatcher() const noexcept;
+    void                    clearGrammarMatcher() noexcept;
 
     torch::Tensor getProposeTokens() const {
         if (propose_stream_ && propose_stream_->sp_output_buffer_->tokens.defined()) {

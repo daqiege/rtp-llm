@@ -6,6 +6,7 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #endif
 #include "autil/EnvUtil.h"
+#include "rtp_llm/cpp/engine_base/grammar/RtpGrammarMatcher.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -945,6 +946,21 @@ void GenerateStream::reportStreamMetrics() {
             if (timeout) {
                 collector.timeout_latency_us = getTimeoutMs() * 1000;
             }
+            // Pull per-stream grammar telemetry off the attached matcher when
+            // the request used grammar. The matcher is single-threaded by
+            // construction (one stream owner), so reading stats without
+            // additional sync is safe at end-of-stream.
+            if (auto* gp = findGrammarProcessor()) {
+                const auto& gs                       = gp->grammarMatcher()->stats();
+                collector.grammar_used_qps           = true;
+                collector.grammar_cache_hit_qps      = gs.cache_hit;
+                collector.grammar_cache_miss_qps     = !gs.cache_hit;
+                collector.grammar_compile_time_us    = gs.compile_time_us;
+                collector.grammar_mask_apply_count   = gs.mask_apply_count;
+                collector.grammar_accept_calls       = gs.accept_calls;
+                collector.grammar_accept_failures    = gs.accept_failures;
+                collector.grammar_rollback_calls     = gs.rollback_calls;
+            }
         }
         // pass tag will cause default tags deep copy
         static kmonitor::MetricsTags timeout_tag("timeout", "true");
@@ -1005,6 +1021,32 @@ int GenerateStream::reuseBlockSize() const {
     int reuse_length       = reuseLength();
     int seq_size_per_block = seqSizePerBlock();
     return reuse_length / seq_size_per_block;
+}
+
+GenerateStream::~GenerateStream() {
+    reportMetric();
+    releaseResource();
+    stream_magic_ = 0;
+}
+
+BaseLogitsProcessor* GenerateStream::findGrammarProcessor() const noexcept {
+    for (const auto& p : logits_processor_list_) {
+        if (p->grammarMatcher() != nullptr) {
+            return p.get();
+        }
+    }
+    return nullptr;
+}
+
+bool GenerateStream::hasGrammarMatcher() const noexcept {
+    return findGrammarProcessor() != nullptr;
+}
+
+void GenerateStream::clearGrammarMatcher() noexcept {
+    logits_processor_list_.erase(
+        std::remove_if(logits_processor_list_.begin(), logits_processor_list_.end(),
+                       [](const BaseLogitsProcessorPtr& p) { return p->grammarMatcher() != nullptr; }),
+        logits_processor_list_.end());
 }
 
 void GenerateStream::setSeqLength(int seq_length) {
