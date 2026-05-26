@@ -285,14 +285,70 @@ class DispatcherE2ETest {
         assertEquals(0, fe3.getRequestCount());
     }
 
+    @Test
+    void preAssignBeStampsTargetsOnEachChunkBody() throws Exception {
+        fe1.enqueue(jsonResponse(200,
+                "{\"response_batch\":[{\"response\":\"r0\"},{\"response\":\"r1\"},{\"response\":\"r2\"}]}"));
+        fe2.enqueue(jsonResponse(200,
+                "{\"response_batch\":[{\"response\":\"r3\"},{\"response\":\"r4\"},{\"response\":\"r5\"}]}"));
+        fe3.enqueue(jsonResponse(200,
+                "{\"response_batch\":[{\"response\":\"r6\"},{\"response\":\"r7\"},{\"response\":\"r8\"}]}"));
+
+        // Mock master /batch_schedule returning 3 BE targets — dispatcher must stamp them
+        // onto chunks 0,1,2 in order so an FE that recognizes pre_assigned_be can skip its
+        // own /schedule round-trip.
+        List<org.flexlb.dao.loadbalance.BatchScheduleTarget> targets = List.of(
+                new org.flexlb.dao.loadbalance.BatchScheduleTarget("10.0.0.1", 23840, 23841),
+                new org.flexlb.dao.loadbalance.BatchScheduleTarget("10.0.0.2", 23840, 23841),
+                new org.flexlb.dao.loadbalance.BatchScheduleTarget("10.0.0.3", 23840, 23841));
+        WebTestClient client = buildClient(/*subBatchSize=*/3, /*preAssignBe=*/true, targets);
+
+        ObjectNode body = mapper.createObjectNode();
+        body.put("model", "qwen");
+        var pb = body.putArray("prompt_batch");
+        for (int i = 0; i < 9; i++) {
+            pb.add("p" + i);
+        }
+
+        client.post().uri("/dispatcher/batch_infer")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(body)
+                .exchange()
+                .expectStatus().isOk();
+
+        // Each FE saw one chunk; each chunk body carries the i-th BE target.
+        verifyChunkHasPreAssignedBe(fe1.takeRequest(), "10.0.0.1");
+        verifyChunkHasPreAssignedBe(fe2.takeRequest(), "10.0.0.2");
+        verifyChunkHasPreAssignedBe(fe3.takeRequest(), "10.0.0.3");
+    }
+
+    private void verifyChunkHasPreAssignedBe(RecordedRequest rec, String expectedIp) throws Exception {
+        assertNotNull(rec);
+        JsonNode bodyJson = mapper.readTree(rec.getBody().readUtf8());
+        JsonNode pre = bodyJson.get("pre_assigned_be");
+        assertNotNull(pre, "chunk body must carry top-level pre_assigned_be when preAssignBe=true");
+        assertEquals(expectedIp, pre.get("server_ip").asText());
+        assertEquals(23840, pre.get("http_port").asInt());
+        assertEquals(23841, pre.get("grpc_port").asInt());
+    }
+
     private WebTestClient buildClient(int subBatchSize) {
+        return buildClient(subBatchSize, /*preAssignBe=*/false, /*targets=*/List.of());
+    }
+
+    private WebTestClient buildClient(int subBatchSize,
+                                      boolean preAssignBe,
+                                      List<org.flexlb.dao.loadbalance.BatchScheduleTarget> targets) {
         List<String> urls = List.of(baseUrl(fe1), baseUrl(fe2), baseUrl(fe3));
         FePool pool = new FePool(() -> urls, url -> true);
 
         WebClientFeClient feClient = new WebClientFeClient(WebClient.builder());
         FanoutService fanout = new FanoutService(feClient, pool);
+        BatchScheduleClient batchScheduleClient = count ->
+                reactor.core.publisher.Mono.just(targets);
         GenericBatchHandler batchHandler = new GenericBatchHandler(
-                fanout, mapper, new SubBatchSpec(SubBatchSpec.Mode.SIZE, subBatchSize));
+                fanout, mapper, new SubBatchSpec(SubBatchSpec.Mode.SIZE, subBatchSize),
+                batchScheduleClient, preAssignBe);
 
         WebClientPassthroughClient passthrough =
                 new WebClientPassthroughClient(WebClient.create(), pool);

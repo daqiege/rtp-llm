@@ -145,6 +145,29 @@ class DispatchConfigTest {
     }
 
     @Test
+    void preAssignBeDefaultsFalse() {
+        DispatchConfig c = DispatchConfig.fromJson(null);
+        assertFalse(c.isPreAssignBe(),
+                "preAssignBe defaults to false so flipping the env on requires explicit operator action");
+    }
+
+    @Test
+    void preAssignBeFromJson() {
+        DispatchConfig c = DispatchConfig.fromJson(
+                "{\"enabled\":true,\"fePoolServiceId\":\"x\",\"preAssignBe\":true}");
+        assertTrue(c.isPreAssignBe());
+    }
+
+    @Test
+    void envOverridesPreAssignBe() {
+        Map<String, String> env = Map.of("DISPATCH_PRE_ASSIGN_BE", "true");
+        DispatchConfig c = DispatchConfig.fromJsonWithEnv(
+                "{\"enabled\":true,\"fePoolServiceId\":\"x\"}", env);
+        assertTrue(c.isPreAssignBe(),
+                "DISPATCH_PRE_ASSIGN_BE=true must turn the optimization on without code change");
+    }
+
+    @Test
     void blankProbePathFailsValidation() {
         Map<String, String> env = Map.of("DISPATCH_PROBE_PATH", "");
         // Blank env is treated as "not set" by EnvConfigOverrides, so default sticks here.

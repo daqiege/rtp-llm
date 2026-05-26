@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import lombok.RequiredArgsConstructor;
+import org.flexlb.dao.loadbalance.BatchScheduleTarget;
 import org.flexlb.dao.pv.DispatchPvLogData;
 import org.flexlb.util.JsonUtils;
 import org.flexlb.util.Logger;
@@ -31,15 +31,37 @@ import java.util.List;
  * consumed by {@link ServerRequest#bodyToMono}, so re-forwarding through {@code WebClient}
  * would lose the body.
  */
-@RequiredArgsConstructor
 public class GenericBatchHandler {
 
     /** Per-request access log, shared with {@code /schedule} / {@code /batch_schedule} → pv.log. */
     private static final org.slf4j.Logger pvLogger = LoggerFactory.getLogger("pvLogger");
 
+    /** Top-level chunk body field carrying a pre-resolved BE target for this chunk. */
+    private static final String FIELD_PRE_ASSIGNED_BE = "pre_assigned_be";
+
     private final FanoutService fanoutService;
     private final ObjectMapper mapper;
     private final SubBatchSpec subBatch;
+    private final BatchScheduleClient batchScheduleClient;
+    private final boolean preAssignBe;
+
+    public GenericBatchHandler(FanoutService fanoutService,
+                               ObjectMapper mapper,
+                               SubBatchSpec subBatch) {
+        this(fanoutService, mapper, subBatch, count -> Mono.just(java.util.List.of()), false);
+    }
+
+    public GenericBatchHandler(FanoutService fanoutService,
+                               ObjectMapper mapper,
+                               SubBatchSpec subBatch,
+                               BatchScheduleClient batchScheduleClient,
+                               boolean preAssignBe) {
+        this.fanoutService = fanoutService;
+        this.mapper = mapper;
+        this.subBatch = subBatch;
+        this.batchScheduleClient = batchScheduleClient;
+        this.preAssignBe = preAssignBe;
+    }
 
     public Mono<ServerResponse> handle(ServerRequest request, BatchEndpointSpec spec) {
         DispatchPvLogData pv = DispatchPvLogData.batch(spec.getPath(), System.currentTimeMillis());
@@ -66,13 +88,17 @@ public class GenericBatchHandler {
                 injectForceBatch(copy);
                 chunkBodies.add(copy);
             }
-            return fanoutService.dispatchChunks(spec.getPath(), chunkBodies, spec)
-                    .map(subs -> PartialFailureMerger.merge(subs, spec, mapper))
-                    .flatMap(merged -> {
-                        pv.setFailedChunks(merged.failedIndices().size());
-                        return merged.allFailed()
-                                ? errorResponse(merged)
-                                : ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(merged.body());
+            return resolvePreAssignedTargets(chunks.size())
+                    .flatMap(targets -> {
+                        stampPreAssignedBe(chunkBodies, targets);
+                        return fanoutService.dispatchChunks(spec.getPath(), chunkBodies, spec)
+                                .map(subs -> PartialFailureMerger.merge(subs, spec, mapper))
+                                .flatMap(merged -> {
+                                    pv.setFailedChunks(merged.failedIndices().size());
+                                    return merged.allFailed()
+                                            ? errorResponse(merged)
+                                            : ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(merged.body());
+                                });
                     });
         }).onErrorResume(e -> {
             Logger.warn("dispatcher request failed: spec={}, err={}",
@@ -150,5 +176,35 @@ public class GenericBatchHandler {
         body.put("failed_count", merged.failedIndices().size());
         body.put("total_chunks", merged.totalChunks());
         return ServerResponse.status(500).contentType(MediaType.APPLICATION_JSON).bodyValue(body);
+    }
+
+    /**
+     * Resolves N pre-assigned BE targets via {@link BatchScheduleClient} when
+     * {@link #preAssignBe} is on, returning {@link List#of()} otherwise. The client itself
+     * collapses every failure path to an empty list, so the caller never has to handle
+     * errors here — an empty list simply means "no stamping happens this round".
+     */
+    private Mono<List<BatchScheduleTarget>> resolvePreAssignedTargets(int chunkCount) {
+        if (!preAssignBe) {
+            return Mono.just(List.of());
+        }
+        return batchScheduleClient.requestTargets(chunkCount);
+    }
+
+    /**
+     * Stamps each chunk body's {@code pre_assigned_be} field with the i-th target. Tolerates
+     * a short target list — callers degrade silently if {@link BatchScheduleClient} returns
+     * fewer targets than requested (or none at all). FE that does not understand the field
+     * ignores it ({@code pydantic extra="ignore"}) and falls through to its own
+     * {@code /schedule} round-trip, so unstamped chunks remain functionally correct.
+     */
+    private void stampPreAssignedBe(List<ObjectNode> chunkBodies, List<BatchScheduleTarget> targets) {
+        if (targets.isEmpty()) {
+            return;
+        }
+        int max = Math.min(chunkBodies.size(), targets.size());
+        for (int i = 0; i < max; i++) {
+            chunkBodies.get(i).set(FIELD_PRE_ASSIGNED_BE, mapper.valueToTree(targets.get(i)));
+        }
     }
 }

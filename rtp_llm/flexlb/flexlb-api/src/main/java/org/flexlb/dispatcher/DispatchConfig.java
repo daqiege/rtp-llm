@@ -71,6 +71,24 @@ public class DispatchConfig {
      */
     private String probePath = "/frontend_health";
 
+    /**
+     * Opt-in BE pre-assignment. When {@code true}, the dispatcher resolves N BE targets via
+     * master's {@code /rtp_llm/batch_schedule} before fanout and stamps each chunk body with
+     * {@code pre_assigned_be={server_ip, http_port, grpc_port}} so the receiving FE can skip
+     * its own master round-trip.
+     *
+     * <p>Default off because it requires FE to recognize the new field — old FE silently
+     * ignores it (pydantic {@code extra="ignore"}) and falls through to the current two-step
+     * routing, so flipping the env variable on without FE support is harmless but wastes
+     * one {@code /batch_schedule} call per request. Flip {@code DISPATCH_PRE_ASSIGN_BE=true}
+     * once FE deploys with recognition + dead-target fallback.
+     *
+     * <p>If the dispatcher's call to {@code /batch_schedule} fails, the WARN is emitted once
+     * and the request degrades silently to the no-stamp path — never block traffic on a
+     * routing optimization.
+     */
+    private boolean preAssignBe = false;
+
     /** Internal cache of the parsed sub-batch spec — populated in {@link #validate()}. */
     private transient SubBatchSpec subBatchSpec;
 

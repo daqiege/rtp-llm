@@ -21,12 +21,15 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -291,6 +294,155 @@ class GenericBatchHandlerTest {
         for (ObjectNode chunk : chunks) {
             assertTrue(chunk.get("generate_config").get("force_batch").asBoolean(),
                     "every chunk must carry force_batch=true so the per-chunk FE schedules its prompts together");
+        }
+    }
+
+
+
+    @Test
+    void preAssignBeStampsTargetOnEachChunkInOrder() {
+        FanoutService fanout = mock(FanoutService.class);
+        when(fanout.dispatchChunks(any(), anyList(), eq(spec))).thenAnswer(inv -> {
+            List<ObjectNode> bodies = inv.getArgument(1);
+            List<SubBatchResult> subs = new ArrayList<>();
+            int start = 0;
+            for (ObjectNode b : bodies) {
+                int sz = b.get("prompt_batch").size();
+                ObjectNode chunkResp = mapper.createObjectNode();
+                ArrayNode arr = chunkResp.putArray("response_batch");
+                for (int i = 0; i < sz; i++) {
+                    arr.add("r" + (start + i));
+                }
+                subs.add(SubBatchResult.ok(chunkResp, sz, start));
+                start += sz;
+            }
+            return Mono.just(subs);
+        });
+        BatchScheduleClient batchClient = mock(BatchScheduleClient.class);
+        List<org.flexlb.dao.loadbalance.BatchScheduleTarget> targets = List.of(
+                new org.flexlb.dao.loadbalance.BatchScheduleTarget("10.0.0.1", 23840, 23841),
+                new org.flexlb.dao.loadbalance.BatchScheduleTarget("10.0.0.2", 23840, 23841),
+                new org.flexlb.dao.loadbalance.BatchScheduleTarget("10.0.0.3", 23840, 23841));
+        when(batchClient.requestTargets(3)).thenReturn(Mono.just(targets));
+
+        GenericBatchHandler handler = new GenericBatchHandler(
+                fanout, mapper, SubBatchSpec.parse("size:2"), batchClient, true);
+        ObjectNode body = mapper.createObjectNode();
+        body.putArray("prompt_batch").add("a").add("b").add("c").add("d").add("e");
+
+        MockServerRequest req = MockServerRequest.builder()
+                .method(HttpMethod.POST)
+                .uri(URI.create("http://x/dispatcher/batch_infer"))
+                .body(Mono.just(body));
+
+        StepVerifier.create(handler.handle(req, spec))
+                .expectNextCount(1)
+                .verifyComplete();
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ObjectNode>> captor = ArgumentCaptor.forClass(List.class);
+        verify(fanout).dispatchChunks(eq("/batch_infer"), captor.capture(), eq(spec));
+        List<ObjectNode> chunks = captor.getValue();
+        assertEquals(3, chunks.size());
+        for (int i = 0; i < 3; i++) {
+            JsonNode pre = chunks.get(i).get("pre_assigned_be");
+            assertNotNull(pre, "chunk " + i + " must have pre_assigned_be when preAssignBe=true");
+            assertEquals("10.0.0." + (i + 1), pre.get("server_ip").asText(),
+                    "chunk " + i + " must carry the i-th target");
+            assertEquals(23840, pre.get("http_port").asInt());
+            assertEquals(23841, pre.get("grpc_port").asInt());
+        }
+    }
+
+    @Test
+    void preAssignBeFailureLeavesChunksUnstampedAndStillFansOut() {
+        FanoutService fanout = mock(FanoutService.class);
+        when(fanout.dispatchChunks(any(), anyList(), eq(spec))).thenAnswer(inv -> {
+            List<ObjectNode> bodies = inv.getArgument(1);
+            List<SubBatchResult> subs = new ArrayList<>();
+            int start = 0;
+            for (ObjectNode b : bodies) {
+                int sz = b.get("prompt_batch").size();
+                ObjectNode chunkResp = mapper.createObjectNode();
+                ArrayNode arr = chunkResp.putArray("response_batch");
+                for (int i = 0; i < sz; i++) {
+                    arr.add("r" + (start + i));
+                }
+                subs.add(SubBatchResult.ok(chunkResp, sz, start));
+                start += sz;
+            }
+            return Mono.just(subs);
+        });
+        BatchScheduleClient batchClient = mock(BatchScheduleClient.class);
+        // Coordinator unreachable / no BE — client collapses to empty list per its contract.
+        when(batchClient.requestTargets(anyInt())).thenReturn(Mono.just(List.of()));
+
+        GenericBatchHandler handler = new GenericBatchHandler(
+                fanout, mapper, SubBatchSpec.parse("size:2"), batchClient, true);
+        ObjectNode body = mapper.createObjectNode();
+        body.putArray("prompt_batch").add("a").add("b").add("c");
+
+        MockServerRequest req = MockServerRequest.builder()
+                .method(HttpMethod.POST)
+                .uri(URI.create("http://x/dispatcher/batch_infer"))
+                .body(Mono.just(body));
+
+        StepVerifier.create(handler.handle(req, spec))
+                .assertNext(resp -> assertEquals(HttpStatus.OK, resp.statusCode()))
+                .verifyComplete();
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ObjectNode>> captor = ArgumentCaptor.forClass(List.class);
+        verify(fanout).dispatchChunks(eq("/batch_infer"), captor.capture(), eq(spec));
+        for (ObjectNode chunk : captor.getValue()) {
+            assertNull(chunk.get("pre_assigned_be"),
+                    "empty target list must leave every chunk unstamped — never half-stamp");
+        }
+    }
+
+    @Test
+    void preAssignBeOffSkipsBatchScheduleClientEntirely() {
+        FanoutService fanout = mock(FanoutService.class);
+        when(fanout.dispatchChunks(any(), anyList(), eq(spec))).thenAnswer(inv -> {
+            List<ObjectNode> bodies = inv.getArgument(1);
+            List<SubBatchResult> subs = new ArrayList<>();
+            int start = 0;
+            for (ObjectNode b : bodies) {
+                int sz = b.get("prompt_batch").size();
+                ObjectNode chunkResp = mapper.createObjectNode();
+                ArrayNode arr = chunkResp.putArray("response_batch");
+                for (int i = 0; i < sz; i++) {
+                    arr.add("r" + (start + i));
+                }
+                subs.add(SubBatchResult.ok(chunkResp, sz, start));
+                start += sz;
+            }
+            return Mono.just(subs);
+        });
+        BatchScheduleClient batchClient = mock(BatchScheduleClient.class);
+
+        GenericBatchHandler handler = new GenericBatchHandler(
+                fanout, mapper, SubBatchSpec.parse("size:2"), batchClient, false);
+        ObjectNode body = mapper.createObjectNode();
+        body.putArray("prompt_batch").add("a").add("b").add("c");
+
+        MockServerRequest req = MockServerRequest.builder()
+                .method(HttpMethod.POST)
+                .uri(URI.create("http://x/dispatcher/batch_infer"))
+                .body(Mono.just(body));
+
+        StepVerifier.create(handler.handle(req, spec))
+                .expectNextCount(1)
+                .verifyComplete();
+
+        verify(batchClient, never()).requestTargets(anyInt());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ObjectNode>> captor = ArgumentCaptor.forClass(List.class);
+        verify(fanout).dispatchChunks(eq("/batch_infer"), captor.capture(), eq(spec));
+        for (ObjectNode chunk : captor.getValue()) {
+            assertNull(chunk.get("pre_assigned_be"),
+                    "preAssignBe=false must leave chunks unstamped — opt-in flag honored");
         }
     }
 
